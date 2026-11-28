@@ -15,7 +15,7 @@ From the repository root:
 
 ```sh
 RUSTFLAGS='-C target-cpu=native' cargo run --locked --release -p ram-compare -- \
-  --trace-format operations --methods twist,spice-typed \
+  --trace-format operations --methods twist,spice-typed,spice-typed-2fp \
   --patterns random,guest --threads 8 \
   --address-bits 16 --log-cycles 20 --chunk-bits 4 \
   --guest-program erc20-mixed-block,pointer-chase --guest-rows memory \
@@ -23,7 +23,7 @@ RUSTFLAGS='-C target-cpu=native' cargo run --locked --release -p ram-compare -- 
   --output results/comparison.json --csv results/comparison.csv
 ```
 
-This runs both methods on random operations, an ERC20 mixed-block pattern and a pointer-chase pattern: six cases, each with one warmup and five measured proofs. The output directories are created automatically. Build time is excluded from benchmark timings.
+This runs the three methods on random operations, an ERC20 mixed-block pattern and a pointer-chase pattern: nine cases, each with one warmup and five measured proofs. The output directories are created automatically. Build time is excluded from benchmark timings. `spice-typed-2fp` is the security-matched comparison: its composed soundness (2^-116.92) is close to Twist's (2^-117.28), while single-fingerprint `spice-typed` reaches 2^-107.91 ([docs/methodology.md](docs/methodology.md)).
 
 | Parameter | Meaning |
 | --- | --- |
@@ -37,9 +37,9 @@ This runs both methods on random operations, an ERC20 mixed-block pattern and a 
 | `--guest-fill repeat` | Repeat the guest access pattern against continuous memory until the requested operation count is reached. |
 | `--seed 1` | Deterministic random seed; default is `1`. |
 
-For a smaller run, change `--log-cycles 20` to `18`. To check sensitivity to measurement order, repeat the command with `--methods spice-typed,twist` and different output filenames. `--patterns random` or `--patterns guest` selects one workload family, and `--patterns locality` adds a seeded synthetic trace with stack, scan and Zipf-heap locality that does not repeat (see [docs/methodology.md](docs/methodology.md#workloads)); `--guest-program` accepts a single program as well as a comma-separated list.
+For a smaller run, change `--log-cycles 20` to `18`. To check sensitivity to measurement order, repeat the command with `--methods spice-typed-2fp,spice-typed,twist` and different output filenames. `--patterns random` or `--patterns guest` selects one workload family, and `--patterns locality` adds a seeded synthetic trace with stack, scan and Zipf-heap locality that does not repeat (see [docs/methodology.md](docs/methodology.md#workloads)); `--guest-program` accepts a single program as well as a comma-separated list.
 
-The comparison explicitly selects `--trace-format operations` and both methods, so it does not depend on executable defaults. Native CPU compilation enables the local machine's optimized kernels; rebuild when moving the binary to a different CPU.
+The comparison explicitly selects `--trace-format operations` and the methods, so it does not depend on executable defaults. Native CPU compilation enables the local machine's optimized kernels; rebuild when moving the binary to a different CPU. Flock's kernels are selected at compile time: a default `aarch64-unknown-linux-gnu` build without `target-cpu` (for example on Graviton) does not enable `aes`, so Flock's GF(2^128) multiplication compiles to its software path, and on x86-64 a portable build without target features falls back the same way and reverses the Twist/Spice result.
 
 ## Workload and timing semantics
 
