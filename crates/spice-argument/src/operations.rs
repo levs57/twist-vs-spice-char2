@@ -734,19 +734,54 @@ pub fn prove_with(
     trace: &AccessTrace,
     options: &Options,
 ) -> Result<ProveResult, Error> {
-    prove_hooked(config, trace, options, None)
+    prove_hooked(config, trace, options, Hook::default())
 }
 
-/// A test hook that edits the CPU evaluations before they are sent and
+/// Test hooks. `cpu` edits the CPU evaluations before they are sent and
 /// absorbed. The prover's own Mosaic claims keep the computed values, so a
 /// wrong evaluation reaches the verifier instead of tripping the prover.
-type CpuHook<'a> = Option<&'a dyn Fn(&mut CpuEvaluations)>;
+#[derive(Default)]
+struct Hook<'a> {
+    cpu: Option<&'a dyn Fn(&mut CpuEvaluations)>,
+    /// Skip the prover's read-value and permutation-product checks, so that
+    /// an inconsistent trace is proved and reaches the verifier.
+    #[cfg(test)]
+    unchecked: bool,
+    /// `(j, p)`: cycle `j` names `p` as its predecessor.
+    #[cfg(test)]
+    previous: Option<(usize, u32)>,
+}
+
+impl Hook<'_> {
+    #[cfg(not(test))]
+    fn checks(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn checks(&self) -> bool {
+        !self.unchecked
+    }
+
+    #[cfg(not(test))]
+    fn previous(&self, _j: usize, last: u32) -> u32 {
+        last
+    }
+
+    #[cfg(test)]
+    fn previous(&self, j: usize, last: u32) -> u32 {
+        match self.previous {
+            Some((i, p)) if i == j => p,
+            _ => last,
+        }
+    }
+}
 
 fn prove_hooked(
     config: &Config,
     trace: &AccessTrace,
     options: &Options,
-    hook: CpuHook<'_>,
+    hook: Hook<'_>,
 ) -> Result<ProveResult, Error> {
     profiling::clear();
     options.validate()?;
@@ -792,10 +827,10 @@ fn prove_hooked(
             let k = trace.addresses[j] as usize;
             if trace.is_write[j] {
                 memory[k] = trace.values[j];
-            } else {
+            } else if hook.checks() {
                 require(trace.values[j] == memory[k], "incorrect typed read value")?;
             }
-            let prev = last[k];
+            let prev = hook.previous(j, last[k]);
             previous.push(prev);
             if prev < base {
                 initial_next[prev as usize] = trace.is_write[j];
@@ -864,10 +899,10 @@ fn prove_hooked(
         }
     };
     // Only adversarial test hooks need a second, unmodified CPU message.
-    let computed = hook.map(|_| cpu.clone());
+    let computed = hook.cpu.map(|_| cpu.clone());
     let mut cpu = cpu;
-    if let Some(hook) = hook {
-        hook(&mut cpu);
+    if let Some(edit) = hook.cpu {
+        edit(&mut cpu);
     }
     absorb_cpu(&mut tr, &cpu);
     let fps = fingerprints(&mut tr, options);
@@ -936,7 +971,9 @@ fn prove_hooked(
         let _span = Span::new("spice.permutation.gkr");
         lean_grandproduct::prove(l + 1 + log_f, leaves, &mut tr, b"spice/typed/permutation")?
     };
-    check_products(&permutation, options)?;
+    if hook.checks() {
+        check_products(&permutation, options)?;
+    }
     let masked = {
         let _span = Span::new("spice.masked.claims");
         let cycle = planes::masked_word_evals(
@@ -1652,17 +1689,156 @@ mod tests {
             values: vec![9, 11, 4, 23],
             is_write: vec![true, false, true, false],
         };
-        let options = Options::default();
-        let honest = prove_with(&config, &trace, &options).unwrap();
-        verify(&honest.statement, &honest.proof).unwrap();
-        let edits: [&dyn Fn(&mut CpuEvaluations); 3] =
-            [&|c| c.value += K::ONE, &|c| c.is_write += K::ONE, &|c| {
-                c.address[1] += K::ONE
-            }];
-        for edit in edits {
-            let r = prove_hooked(&config, &trace, &options, Some(edit)).unwrap();
-            let err = verify(&r.statement, &r.proof).unwrap_err();
-            assert!(format!("{err:?}").contains("mosaic"), "{err:?}");
+        for options in [Options::default(), Options::TWO_FINGERPRINTS] {
+            let honest = prove_with(&config, &trace, &options).unwrap();
+            verify_with(&honest.statement, &honest.proof, &options).unwrap();
+            let edits: [&dyn Fn(&mut CpuEvaluations); 3] =
+                [&|c| c.value += K::ONE, &|c| c.is_write += K::ONE, &|c| {
+                    c.address[1] += K::ONE
+                }];
+            for edit in edits {
+                let hook = Hook {
+                    cpu: Some(edit),
+                    ..Hook::default()
+                };
+                let r = prove_hooked(&config, &trace, &options, hook).unwrap();
+                let err = verify_with(&r.statement, &r.proof, &options).unwrap_err();
+                assert!(format!("{err:?}").contains("mosaic"), "{err:?}");
+            }
+        }
+    }
+
+    /// `2^n` consistent operations on `2^a` cells, most of them on four hot
+    /// cells, so that cells are read again after being written.
+    fn hot_trace(a: usize, n: usize) -> AccessTrace {
+        let mut s = 5u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s >> 11
+        };
+        let initial: Vec<u64> = (0..1u64 << a).map(|i| 100 + i).collect();
+        let mut memory = initial.clone();
+        let mut t = AccessTrace {
+            initial,
+            addresses: Vec::new(),
+            values: Vec::new(),
+            is_write: Vec::new(),
+        };
+        for _ in 0..1usize << n {
+            let cells = if next() % 4 == 0 { 1 << a } else { 4 };
+            let k = (next() % cells) as usize;
+            let w = next() % 3 == 0;
+            if w {
+                memory[k] = next() % 1000;
+            }
+            t.addresses.push(k as u32);
+            t.values.push(memory[k]);
+            t.is_write.push(w);
+        }
+        t
+    }
+
+    fn consistent(t: &AccessTrace) -> bool {
+        let mut memory = t.initial.clone();
+        (0..t.values.len()).all(|j| {
+            let k = t.addresses[j] as usize;
+            if t.is_write[j] {
+                memory[k] = t.values[j];
+            }
+            memory[k] == t.values[j]
+        })
+    }
+
+    /// A read `s` whose cell was written after an earlier access `j0` that
+    /// left a different value in it.
+    fn stale_read(t: &AccessTrace) -> (usize, usize) {
+        (0..t.values.len())
+            .filter(|&s| !t.is_write[s])
+            .find_map(|s| {
+                let prior: Vec<usize> = (0..s)
+                    .filter(|&i| t.addresses[i] == t.addresses[s])
+                    .collect();
+                let (&last, earlier) = prior.split_last()?;
+                let &j0 = earlier
+                    .iter()
+                    .rev()
+                    .find(|&&i| t.values[i] != t.values[s])?;
+                t.is_write[last].then_some((s, j0))
+            })
+            .expect("trace has a stale read")
+    }
+
+    #[test]
+    fn verifier_rejects_inconsistent_traces_from_an_unchecked_prover() {
+        let config = Config {
+            address_bits: 3,
+            chunk_bits: 1,
+            ..Config::default()
+        };
+        let trace = hot_trace(3, 6);
+        assert!(consistent(&trace));
+        let j = (0..trace.values.len())
+            .rev()
+            .find(|&j| !trace.is_write[j])
+            .expect("a read");
+        let (s, j0) = stale_read(&trace);
+        let k = trace.addresses[s];
+        let unchecked = || Hook {
+            unchecked: true,
+            ..Hook::default()
+        };
+        let pointer = |p: u32| Hook {
+            previous: Some((s, p)),
+            ..unchecked()
+        };
+        for options in [Options::default(), Options::TWO_FINGERPRINTS] {
+            let honest = prove_with(&config, &trace, &options).unwrap();
+            verify_with(&honest.statement, &honest.proof, &options).unwrap();
+            let (_, _, l, _) = dims(&honest.statement);
+            let base = 1u32 << l;
+            let truth = (0..s)
+                .rev()
+                .find(|&i| trace.addresses[i] == k)
+                .map(|i| base | i as u32)
+                .unwrap();
+            let reject = |t: &AccessTrace, hook: Hook<'_>| {
+                let r = prove_hooked(&config, t, &options, hook).unwrap();
+                assert!(verify_with(&r.statement, &r.proof, &options).is_err());
+                assert!(verify_with(&honest.statement, &r.proof, &options).is_err());
+            };
+            // The hooks alone are not rejected: with the true pointer and no
+            // checks, the honest trace verifies.
+            let r = prove_hooked(&config, &trace, &options, pointer(truth)).unwrap();
+            verify_with(&r.statement, &r.proof, &options).unwrap();
+            // Reads of values the memory does not hold, which the checked
+            // prover refuses: a flipped value, a flipped address, and the
+            // value from before the last write (with the true pointer).
+            let mut value = trace.clone();
+            value.values[j] ^= 1;
+            let mut address = trace.clone();
+            address.addresses[j] ^= 1;
+            let mut stale = trace.clone();
+            stale.values[s] = trace.values[j0];
+            for t in [&value, &address, &stale] {
+                assert!(!consistent(t));
+                assert!(prove_with(&config, t, &options).is_err());
+                reject(t, unchecked());
+            }
+            // The stale value with a pointer to the access it came from.
+            reject(&stale, pointer(base | j0 as u32));
+            // An honest read whose pointer skips the last write: to `j0`, or
+            // to the cell's initial slot. The checked prover's product check
+            // refuses both.
+            for p in [base | j0 as u32, k] {
+                let checked = Hook {
+                    previous: Some((s, p)),
+                    ..Hook::default()
+                };
+                assert!(prove_hooked(&config, &trace, &options, checked).is_err());
+                reject(&trace, pointer(p));
+            }
         }
     }
 
