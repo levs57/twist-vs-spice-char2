@@ -508,6 +508,74 @@ fn relabelled_load_address_fails_the_stand_in() {
     }
 }
 
+fn reads_match_memory(tr: &AccessTrace) -> bool {
+    let mut memory = tr.initial.clone();
+    let rv = &tr.read_values.as_ref().unwrap()[0];
+    (0..tr.writes.len()).all(|j| {
+        let k = tr.writes[j] as usize;
+        let ok = rv[j] == memory[k];
+        memory[k] = tr.new_values[j];
+        ok
+    })
+}
+
+#[test]
+fn rejects_read_values_the_memory_does_not_hold() {
+    // The prover takes the read values from the trace without replaying
+    // memory, so each forged trace below is proved and reaches the verifier.
+    let tr = trace(8, 6, 3, 6, 39);
+    assert!(reads_match_memory(&tr));
+    let rv = &tr.read_values.as_ref().unwrap()[0];
+    let loads: Vec<usize> = (0..tr.writes.len())
+        .filter(|&j| rv[j] == tr.new_values[j])
+        .collect();
+    let j = loads[0];
+    // A load whose cell was stored to after an earlier access that left a
+    // different value: reading that value is a stale read.
+    let (s, stale) = loads
+        .iter()
+        .find_map(|&s| {
+            let prior: Vec<usize> = (0..s).filter(|&i| tr.writes[i] == tr.writes[s]).collect();
+            let (&last, earlier) = prior.split_last()?;
+            let &j0 = earlier.iter().rev().find(|&&i| tr.new_values[i] != rv[s])?;
+            (tr.new_values[last] != rv[last]).then_some((s, tr.new_values[j0]))
+        })
+        .expect("trace has a stale read");
+    fn rv_mut(t: &mut AccessTrace) -> &mut Vec<u64> {
+        &mut t.read_values.as_mut().unwrap()[0]
+    }
+    let mut forged = Vec::new();
+    let mut t = tr.clone();
+    rv_mut(&mut t)[j] ^= 1;
+    forged.push(t);
+    // The load also writes the forged value back, so Inc stays zero.
+    let mut t = tr.clone();
+    rv_mut(&mut t)[j] ^= 1;
+    t.new_values[j] ^= 1;
+    forged.push(t);
+    // Another cell, with the value read from the honest one.
+    let mut t = tr.clone();
+    t.writes[j] ^= 1;
+    t.reads[0][j] ^= 1;
+    forged.push(t);
+    let mut t = tr.clone();
+    rv_mut(&mut t)[s] = stale;
+    t.new_values[s] = stale;
+    forged.push(t);
+    util::set_lenient();
+    for order in ORDERS {
+        let cfg = config(6, 3, order, false, true);
+        let honest = prove(&cfg, &tr).unwrap();
+        verify(&honest.statement, &honest.proof).unwrap();
+        for t in &forged {
+            assert!(!reads_match_memory(t));
+            let result = prove(&cfg, t).unwrap();
+            assert!(verify(&result.statement, &result.proof).is_err());
+            assert!(verify(&honest.statement, &result.proof).is_err());
+        }
+    }
+}
+
 #[test]
 fn rejects_tampered_public_final_memory() {
     // Item 4: final memory is checked at the read check's address point.
